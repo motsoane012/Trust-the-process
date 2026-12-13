@@ -72,6 +72,8 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:0;min-height:cal
     <div id="status">Loading…</div>
   </div>
   <div class="toggles" id="toggles" aria-label="Strategies"></div>
+  <div class="legend" style="padding-bottom:8px"><span id="presetNote"></span></div>
+  <div style="padding:0 14px 12px"><button class="chip" id="presetBtn" hidden>Use backtested settings</button></div>
   <div class="legend">
     <span><b style="color:var(--buy)">Green box</b> safe buy zone</span>
     <span><b style="color:var(--sell)">Red box</b> safe sell zone</span>
@@ -652,6 +654,7 @@ const PAIRS = { BTC: { sym: 'BTCUSDT', label: 'BTC/USDT', dp: 2 }, GOLD: { sym: 
 const TF_MS = { '5m': 3e5, '15m': 9e5, '1h': 36e5, '1d': 864e5 };
 const REST = ['https://api.binance.com', 'https://data-api.binance.vision'];
 const WS = 'wss://stream.binance.com:9443/ws/';
+const PRESETS = {"BTC_15m":{"strategies":["fib","crt"],"minScore":3,"rr":3,"ok":true,"test":{"period":"2026-01-01 → 2026-12-13","trades":50,"win":34,"avgR":0.14},"allOnTestAvgR":-0.15},"BTC_1h":{"strategies":["sr","fib"],"minScore":3,"rr":3,"ok":true,"test":{"period":"2025-01-01 → 2026-12-13","trades":38,"win":29,"avgR":0.08},"allOnTestAvgR":-0.06},"BTC_1d":{"strategies":["tl","fib","crt"],"minScore":3,"rr":3,"ok":false,"test":{"period":"2024-01-01 → 2026-12-12","trades":4,"win":25,"avgR":-0.01},"allOnTestAvgR":-0.32}}; // trained by backtest.js on real Binance history
 const COLORS = { smc: '#a78bfa', sr: '#3d8bfd', tl: '#2dd4bf', ob: '#f97316', fib: '#94a3b8', crt: '#f2b632' };
 
 const store = {
@@ -663,6 +666,7 @@ const S = {
   on: store.get('on', { smc: true, sr: true, tl: true, ob: true, fib: true, crt: true }),
   candles: [], daily: [], an: null, sigs: [], trades: [], zones: null, sel: null,
   ws: null, gen: 0, alerts: false, lastAlerted: null,
+  usePreset: store.get('usePreset', true),
 };
 const $ = id => document.getElementById(id);
 const fmt = (x, dp = 2) => x == null || !isFinite(x) ? '—' : x.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
@@ -870,8 +874,12 @@ function analyse(first) {
   const c = closedCandles(); if (c.length < 120) return;
   const dailyDone = S.daily.filter(d => d.t + E.DAY <= Date.now());
   S.an = E.analyse(c, {}, dailyDone);
+  const pr = preset();
+  if (pr && S.usePreset) { S.on = Object.fromEntries(E.STRATS.map(k => [k, pr.strategies.includes(k)])); renderToggles(); }
   const en = enabled();
-  S.sigs = en.length ? E.signals(S.an, en, { minScore: Math.min(2, en.length) }) : [];
+  const sopts = pr && S.usePreset ? { minScore: pr.minScore, rr: pr.rr } : { minScore: Math.min(2, en.length) };
+  S.sigs = en.length ? E.signals(S.an, en, sopts) : [];
+  renderPreset();
   S.trades = E.simulate(c, S.sigs);
   S.zones = E.safeZones(S.an, en);
   // de-clutter: merge overlapping safe zones, keep the 2 nearest per side
@@ -996,11 +1004,22 @@ $('histList').addEventListener('click', e => {
 });
 
 // ---------------------------------------------------------------- controls
+function preset() { return PRESETS[S.pair + '_' + S.tf] || null; }
+function renderPreset() {
+  const pr = preset(), el = $('presetNote'); if (!el) return;
+  if (!pr) { el.innerHTML = `<b style="color:var(--gold)">Not backtested yet</b> for ${esc(PAIRS[S.pair].label)} ${esc(S.tf.toUpperCase())}. Treat signals as untested.`; $('presetBtn').hidden = true; return; }
+  $('presetBtn').hidden = false; $('presetBtn').textContent = S.usePreset ? 'Using backtested settings — tap to customise' : 'Use backtested settings';
+  const t = pr.test;
+  el.innerHTML = pr.ok
+    ? `<b style="color:var(--buy)">Backtested:</b> ${esc(pr.strategies.map(k => E.STRAT_NAMES[k]).join(' + '))}, score ≥ ${pr.minScore}, target 1:${pr.rr}. Unseen test ${esc(t.period)}: ${t.trades} trades, win ${t.win}%, ${t.avgR >= 0 ? '+' : ''}${t.avgR}R per trade (all strategies on: ${pr.allOnTestAvgR}R).`
+    : `<b style="color:var(--sell)">No edge found:</b> best ${esc(S.tf.toUpperCase())} settings failed on unseen data (${t.trades} test trades, ${t.avgR}R per trade). Don't trade this timeframe on these signals.`;
+}
 function renderToggles() {
   $('toggles').innerHTML = E.STRATS.map(k => `<button class="chip" data-s="${k}" aria-pressed="${!!S.on[k]}"><i style="background:${COLORS[k]}"></i>${esc(E.STRAT_NAMES[k])}</button>`).join('');
 }
 $('toggles').addEventListener('click', e => {
   const b = e.target.closest('[data-s]'); if (!b) return;
+  S.usePreset = false; store.set('usePreset', false);
   S.on[b.dataset.s] = !S.on[b.dataset.s]; store.set('on', S.on); renderToggles(); S.sel = null; analyse(true);
 });
 function bindSeg(id, attr, key) {
@@ -1034,6 +1053,7 @@ $('alertBtn').addEventListener('click', async () => {
   $('alertNote').textContent = S.alerts ? ('Notification' in window && Notification.permission === 'granted' ? 'Sound + notifications on. Keep this page open.' : 'Sound on. Notifications blocked by this browser — sound only.') : 'Alerts work while this page is open.';
 });
 
+$('presetBtn').addEventListener('click', () => { S.usePreset = !S.usePreset; store.set('usePreset', S.usePreset); if (!S.usePreset) { S.on = { smc: true, sr: true, tl: true, ob: true, fib: true, crt: true }; renderToggles(); } S.sel = null; analyse(true); });
 renderToggles();
 bindSeg('pairSeg', 'pair', 'pair');
 bindSeg('tfSeg', 'tf', 'tf');
