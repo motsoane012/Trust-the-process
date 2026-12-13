@@ -892,8 +892,9 @@ function closedCandles() {
   const last = c[c.length - 1];
   return last.t + TF_MS[S.tf] > Date.now() ? c.slice(0, -1) : c; // drop the still-forming candle
 }
-function plannedTrade() {
-  const an = S.an, z = S.zones; if (!an || !z || !z.zones.length) return null;
+function plannedTrade() { return plannedTradeFor(S.an, S.zones); }
+function plannedTradeFor(an, z) {
+  if (!an || !z || !z.zones.length) return null;
   const n = an.c.length, px = an.c[n - 1].c, a = an.atr[n - 1];
   const want = z.trend === -1 ? 'sell' : 'buy';
   const pool = z.zones.filter(r => r.side === want && r.safe).length ? z.zones.filter(r => r.side === want && r.safe)
@@ -1106,7 +1107,13 @@ function runSet(pair, tf, c, daily) {
   const en = usePr ? pr.strategies : E.STRATS.filter(k => S.on[k]);
   const sigs = en.length ? E.signals(an, en, usePr ? { minScore: pr.minScore, rr: pr.rr } : { minScore: Math.min(2, en.length) }) : [];
   const trades = E.simulate(cl, sigs).map(t => ({ ...t, pair, tf, t: cl[t.entryI].t, open: t.why === 'time' && t.exitI >= cl.length - 1 }));
-  return { pair, tf, sigs, trades, from: cl[0] && cl[0].t, to: cl.length && cl[cl.length - 1].t, mode: usePr ? 'backtested' : en.map(k => E.STRAT_NAMES[k]).join(' + ') };
+  const latest = sigs[sigs.length - 1] || null, lt = latest && trades.find(t => t.sig === latest);
+  const live = latest && ((lt && lt.open) || (!lt && latest.i >= cl.length - 1)) ? latest : null;
+  const zones = E.safeZones(an, en);
+  const plan = plannedTradeFor(an, zones);
+  const closed = trades.filter(t => !t.open);
+  return { pair, tf, sigs, trades, live, plan, trend: an.swing.trend[cl.length - 1] || 0, crt: an.isDaily ? 0 : (an.crtBias[cl.length - 1] || 0),
+    price: cl.length ? cl[cl.length - 1].c : null, perf: { n: closed.length, avgR: closed.length ? closed.reduce((a, t) => a + t.r, 0) / closed.length : 0 }, from: cl[0] && cl[0].t, to: cl.length && cl[cl.length - 1].t, mode: usePr ? 'backtested' : en.map(k => E.STRAT_NAMES[k]).join(' + ') };
 }
 async function getSet(pair, tf) {
   if (pair === S.pair && tf === S.tf && S.an) return runSet(pair, tf, S.candles, S.daily);
@@ -1115,6 +1122,33 @@ async function getSet(pair, tf) {
   const sym = PAIRS[pair].sym;
   const [c, d] = await Promise.all([klines(sym, tf, tf === '1d' ? 1000 : 1500), tf === '1d' ? null : klines(sym, '1d', 60)]);
   const v = runSet(pair, tf, c, d); sumCache[key] = { at: Date.now(), v }; return v;
+}
+// Combine every chart's current state into ONE signal per pair.
+// Vote: live signal = 3, safe-zone plan = 1.5, swing trend = 1, CRT bias = 0.5 (each +1 buy / -1 sell),
+// scaled by how well that chart's signals did on the loaded history.
+function consensus(sets) {
+  const out = [];
+  for (const pair of [...new Set(sets.map(x => x.pair))]) {
+    const rows = sets.filter(x => x.pair === pair).map(x => {
+      const w = x.perf.n < 5 ? 1 : x.perf.avgR > 0 ? Math.min(2, 1 + x.perf.avgR) : x.perf.n >= 10 ? 0.25 : 0.6;
+      const parts = [];
+      if (x.live) parts.push({ what: (x.live.dir === 1 ? 'Live BUY' : 'Live SELL') + ' ' + x.live.grade, dir: x.live.dir, pts: 3 });
+      else if (x.plan) parts.push({ what: (x.plan.dir === 1 ? 'Buy' : 'Sell') + ' limit at ' + (x.plan.safe ? 'safe ' : '') + 'zone', dir: x.plan.dir, pts: 1.5 });
+      if (x.trend) parts.push({ what: x.trend === 1 ? 'Uptrend' : 'Downtrend', dir: x.trend, pts: 1 });
+      if (x.crt) parts.push({ what: 'CRT ' + (x.crt === 1 ? 'bullish' : 'bearish'), dir: x.crt, pts: 0.5 });
+      const raw = parts.reduce((a, p) => a + p.dir * p.pts, 0), max = parts.reduce((a, p) => a + p.pts, 0) || 1;
+      return { x, w, parts, vote: raw / max, weighted: raw / max * w };
+    });
+    const tw = rows.reduce((a, r) => a + r.w, 0) || 1, score = rows.reduce((a, r) => a + r.weighted, 0) / tw;
+    const dir = score >= 0.35 ? 1 : score <= -0.35 ? -1 : 0;
+    let trade = null, from = null;
+    if (dir) {
+      const agree = rows.filter(r => r.vote * dir > 0).sort((a, b) => b.w - a.w);
+      for (const r of agree) { const c = r.x.live && r.x.live.dir === dir ? r.x.live : r.x.plan && r.x.plan.dir === dir ? r.x.plan : null; if (c) { trade = c; from = r.x; break; } }
+    }
+    out.push({ pair, dir, score, conf: Math.round(Math.abs(score) * 100), rows, trade, from });
+  }
+  return out;
 }
 function summarize(sets) {
   const lots = +$('lots').value || 0, fx = +$('fx').value || 0;
@@ -1129,7 +1163,7 @@ function summarize(sets) {
   }
   const cur = all.length ? (all[all.length - 1].r > 0 ? runW + ' wins' : run + ' losses') : '—';
   const group = (keyFn) => { const m = {}; for (const t of all) for (const k of [].concat(keyFn(t))) { const g = m[k] = m[k] || { n: 0, w: 0, R: 0, usd: 0 }; g.n++; g.R += t.r; g.usd += usd(t); if (t.r > 0) g.w++; } return Object.entries(m).sort((a, b) => b[1].R - a[1].R); };
-  return { all, st, curve, money, mDD, worst, best, cur, openN, lots, fx, sets,
+  return { all, st, curve, money, mDD, worst, best, cur, openN, lots, fx, sets, cons: consensus(sets),
     bySetup: group(t => t.sig.reasons.map(r => REASON[r] || r)),
     bySide: group(t => t.dir === 1 ? 'BUY signals' : 'SELL signals'),
     byGrade: group(t => 'Grade ' + t.sig.grade),
@@ -1154,8 +1188,32 @@ function renderSummary(r) {
   const span = r.sets.filter(x => x.from).map(x => x.from), end = r.sets.filter(x => x.to).map(x => x.to);
   const dfm = t => new Date(t).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
   const table = (title, rows) => rows.length ? `<div><p class="secT">${title}</p><div class="scroll"><table class="bk num"><thead><tr><th>${title.split(' ')[1] ? 'Group' : 'Group'}</th><th>Trades</th><th>Win %</th><th>Total R</th><th>Avg R</th>${lots ? '<th>Money</th>' : ''}</tr></thead><tbody>${rows.map(([k, g]) => `<tr><td>${esc(k)}</td><td>${g.n}</td><td>${fmt(g.w / g.n * 100, 0)}%</td><td class="${g.R >= 0 ? 'buy' : 'sell'}">${sgn(g.R.toFixed(1))}</td><td>${sgn((g.R / g.n).toFixed(2))}</td>${lots ? `<td class="${g.usd >= 0 ? 'buy' : 'sell'}">${money(g.usd)}</td>` : ''}</tr>`).join('')}</tbody></table></div></div>` : '';
-  if (!r.all.length) { $('sumOut').innerHTML = `<p class="muted">No closed trades yet for this selection${r.openN ? ` (${r.openN} still open)` : ''}. Try "All timeframes" or switch strategies on.</p>`; return; }
-  $('sumOut').innerHTML = `
+  const consHTML = r.cons.map(c => {
+    const name = c.pair === 'BTC' ? 'BTC/USDT' : 'Gold (PAXG)', dp = PAIRS[c.pair].dp;
+    const word = c.dir === 1 ? 'BUY' : c.dir === -1 ? 'SELL' : 'WAIT', cls = c.dir === 1 ? 'buy' : c.dir === -1 ? 'sell' : '';
+    const t = c.trade;
+    let tr = '';
+    if (t) {
+      const p = lots ? E.position({ asset: c.pair, equity: +$('equity').value || 0, lots, entry: t.entry, stop: t.stop, tp1: t.tp1, tp2: t.tp2, dir: t.dir }) : null;
+      tr = `<dl class="kv num" style="margin-top:8px">
+        <dt>${t.plan ? 'Limit entry (wait for price)' : 'Entry (live signal)'}</dt><dd>${fmt(t.entry, dp)}</dd>
+        <dt>Stop loss</dt><dd class="sell">${fmt(t.stop, dp)}${p ? ' · ' + money(p.loss) : ''}</dd>
+        <dt>Take profit 1</dt><dd class="buy">${fmt(t.tp1, dp)}${p ? ' · +' + money(p.win1) : ''}</dd>
+        <dt>Take profit 2</dt><dd class="buy">${fmt(t.tp2, dp)}${p ? ' · +' + money(p.win2) : ''}</dd>
+        <dt>Levels from</dt><dd>${esc(c.from.tf.toUpperCase())} chart${p ? ` · risk ${fmt(p.riskPct, 1)}% of equity` : ''}</dd></dl>`;
+    } else if (c.dir) tr = '<p class="muted" style="margin:8px 0 0">Direction agreed, but no chart has a clean entry right now. Wait for a live signal or a safe zone.</p>';
+    else tr = '<p class="muted" style="margin:8px 0 0">The charts disagree or are neutral. No trade: wait until they line up.</p>';
+    const votes = c.rows.map(v => `<tr><td>${esc(v.x.tf.toUpperCase())}</td><td style="text-align:left">${v.parts.map(p => `<span class="${p.dir > 0 ? 'buy' : 'sell'}">${esc(p.what)}</span>`).join(', ') || '<span class="muted">nothing</span>'}</td><td class="${v.vote > 0 ? 'buy' : v.vote < 0 ? 'sell' : ''}">${v.vote > 0 ? '▲' : v.vote < 0 ? '▼' : '–'} ${Math.round(Math.abs(v.vote) * 100)}%</td><td>${v.x.perf.n ? sgn(v.x.perf.avgR.toFixed(2)) + 'R' : '—'}</td><td>×${v.w.toFixed(2)}</td></tr>`).join('');
+    return `<div class="card" style="border-color:${c.dir === 1 ? 'var(--buy)' : c.dir === -1 ? 'var(--sell)' : 'var(--line)'}">
+      <p class="secT" style="margin:0">Overall signal · ${esc(name)} · ${esc(r.sets.filter(x => x.pair === c.pair).map(x => x.tf.toUpperCase()).join(' + '))}</p>
+      <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap"><span class="${cls}" style="font-size:34px;font-weight:800">${word}</span><span class="grade">Agreement ${c.conf}%</span></div>
+      ${tr}
+      <details style="margin-top:8px"><summary class="muted" style="cursor:pointer">How each timeframe voted</summary>
+      <div class="scroll"><table class="bk num" style="margin-top:6px"><thead><tr><th>TF</th><th style="text-align:left">Says now</th><th>Vote</th><th>Recent avg</th><th>Weight</th></tr></thead><tbody>${votes}</tbody></table></div>
+      <p class="muted" style="margin:6px 0 0">Live signal counts most, then safe-zone plan, swing trend, CRT bias. Timeframes whose signals did better recently get more weight. BUY/SELL needs 35%+ agreement.</p></details></div>`;
+  }).join('');
+  if (!r.all.length) { $('sumOut').innerHTML = consHTML + `<p class="muted">No closed trades yet for this selection${r.openN ? ` (${r.openN} still open)` : ''}.</p>`; return; }
+  $('sumOut').innerHTML = consHTML + `
     <p class="muted" style="margin:0 0 10px">${esc(r.sets.map(x => (x.pair === 'BTC' ? 'BTC' : 'Gold') + ' ' + x.tf.toUpperCase()).join(', '))} · ${esc(dfm(Math.min(...span)))} → ${esc(dfm(Math.max(...end)))} · settings: ${esc([...new Set(r.sets.map(x => x.mode))].join(' / '))}</p>
     <div class="big num">
       <div><small>Closed trades</small><strong>${st.trades}</strong></div>
@@ -1179,7 +1237,8 @@ function renderSummary(r) {
     <p class="muted" style="margin:0">Replayed on the candles loaded from Binance (about 1,500 per timeframe). Entry at next candle open; stop and target hit in the same candle counts as a loss. Past results don't guarantee future profit.</p>`;
   drawCurve(r.curve);
   $('sumCopy').onclick = async () => {
-    const txt = `Signal Desk summary — ${r.sets.map(x => x.pair + ' ' + x.tf).join(', ')}\nTrades ${st.trades} | Win ${fmt(st.winRate, 0)}% | Total ${sgn(st.totalR.toFixed(1))}R | Avg ${sgn(st.avgR.toFixed(2))}R | PF ${isFinite(st.pf) ? fmt(st.pf) : '∞'} | Max DD ${st.maxDD.toFixed(1)}R` + (lots ? `\nWith ${lots} lot: ${money(r.money)} (max drawdown ${money(r.mDD)})` : '');
+    const sig = r.cons.map(c => `${c.pair}: ${c.dir === 1 ? 'BUY' : c.dir === -1 ? 'SELL' : 'WAIT'} (${c.conf}% agreement)` + (c.trade ? ` entry ${fmt(c.trade.entry)} SL ${fmt(c.trade.stop)} TP ${fmt(c.trade.tp1)}` : '')).join('\n');
+    const txt = sig + `\nSignal Desk summary — ${r.sets.map(x => x.pair + ' ' + x.tf).join(', ')}\nTrades ${st.trades} | Win ${fmt(st.winRate, 0)}% | Total ${sgn(st.totalR.toFixed(1))}R | Avg ${sgn(st.avgR.toFixed(2))}R | PF ${isFinite(st.pf) ? fmt(st.pf) : '∞'} | Max DD ${st.maxDD.toFixed(1)}R` + (lots ? `\nWith ${lots} lot: ${money(r.money)} (max drawdown ${money(r.mDD)})` : '');
     try { await navigator.clipboard.writeText(txt); $('sumCopy').textContent = 'Copied'; } catch { $('sumCopy').textContent = 'Copy not allowed here'; }
   };
 }
